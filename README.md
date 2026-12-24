@@ -58,7 +58,7 @@ By default, the fourth read from a row also closes the row, as in the current [R
 | separate precharges | After the fourth read, a separate precharge closes the row. It waits in the same queue as the refreshes. The runs with LeakyHammer's controller also close rows in this way, after 4 or 16 reads. |
 | rows stay open | A row is closed only when another row of its bank is needed. The sender then reads two rows in turn. |
 
-The two ranks become due for a refresh together, with the sender's (`sender first`) or the receiver's (`receiver first`) first in the queue, `half an interval apart`, or at `random` times. In Table I, random times are four draws for each of the ten placements. If a name gives no refresh time, the sender's refresh is first. A name with a percentage gives the time from the sender's refresh to the receiver's.
+The two ranks become due for a refresh together, with the sender's (`sender first`) or the receiver's (`receiver first`) first in the queue, `half an interval apart`, at a `random` distance that stays the same during a run (random refresh times in the names), or with every single refresh at a random time within its interval (`each at random`). In Table I, the random distances are four draws for each of the ten placements. If a name gives no refresh time, the sender's refresh is first. A name with a percentage gives the time from the sender's refresh to the receiver's.
 
 With PRAC off there is nothing to postpone, so the postponed rules have no such runs. The PRAC-off row of Table I is the larger value of the shared queue and the per-rank queues. In Table II, one RFM command and the threshold of 1024 with 100 µs per bit change nothing if PRAC is off, so their PRAC-off value is that of the busy receiver host.
 

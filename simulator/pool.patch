@@ -562,7 +562,7 @@ index cf1cdca..bb9dc36 100644
                      request_found = fits && m_dram->check_ready(req_it->command, req_it->addr_vec);
                      req_buffer = &buffer;
 diff --git a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/refresh/all_bank_refresh.cpp b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/refresh/all_bank_refresh.cpp
-index cf27477..29a5556 100644
+index cf27477..67cd635 100644
 --- a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/refresh/all_bank_refresh.cpp
 +++ b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/refresh/all_bank_refresh.cpp
 @@ -1,8 +1,12 @@
@@ -578,7 +578,7 @@ index cf27477..29a5556 100644
  
  namespace Ramulator {
  
-@@ -19,10 +23,26 @@ class AllBankRefresh : public IRefreshManager, public Implementation {
+@@ -19,10 +23,30 @@ class AllBankRefresh : public IRefreshManager, public Implementation {
      int m_nrefi = -1;
      int m_ref_req_id = -1;
      Clk_t m_next_refresh_cycle = -1;
@@ -586,6 +586,9 @@ index cf27477..29a5556 100644
 +    bool m_reverse = false;
 +    int  m_shift = 0;                // refresh of rank 1 this many percent of an interval after rank 0
 +    int  m_phase_seed = -1;         // >= 0: every rank gets its own random refresh phase
++    bool m_random_each = false;     // with phase_seed: every single refresh comes due at a random time within its own interval
++    std::vector<Clk_t> m_due;       // for random_each: when the next refresh of each rank comes due
++    std::mt19937_64 m_rng;
 +    int m_split = 1;                // > 1: same-bank refreshes, this many per interval and rank
 +    bool m_postpone = false;        // a refresh that comes due while its rank recovers is queued only after the recovery
 +    std::vector<Clk_t> m_off;       // refresh phase of each rank
@@ -600,12 +603,13 @@ index cf27477..29a5556 100644
 +      m_reverse = param<bool>("reverse").default_val(false);
 +      m_phase_seed = param<int>("phase_seed").default_val(-1);
 +      m_shift = param<int>("shift_pct").default_val(0);
++      m_random_each = param<bool>("random_each").default_val(false);
 +      m_split = param<bool>("same_bank").default_val(false) ? 4 : 1;
 +      m_postpone = param<bool>("postpone").default_val(false);
      };
  
      void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
-@@ -31,21 +51,40 @@ class AllBankRefresh : public IRefreshManager, public Implementation {
+@@ -31,21 +55,44 @@ class AllBankRefresh : public IRefreshManager, public Implementation {
        m_dram_org_levels = m_dram->m_levels.size();
        m_num_ranks = m_dram->get_level_size("rank");
  
@@ -625,6 +629,8 @@ index cf27477..29a5556 100644
 +        if (m_shift > 0 && r == 1) m_off[r] = (Clk_t)m_shift * m_nrefi / 100;
 +        if (m_phase_seed >= 0) m_off[r] = rng() % m_nrefi;
 +      }
++      m_rng.seed(9000 + m_phase_seed);
++      for (int r = 0; r < m_num_ranks; r++) m_due.push_back(m_nrefi + m_rng() % m_nrefi);
 +      register_stat(s_postponed).name("refresh_postponed");
 +      register_stat(s_max_held).name("refresh_max_held");
      };
@@ -638,7 +644,9 @@ index cf27477..29a5556 100644
 +      for (int k = 0; k < m_num_ranks; k++) {
 +        int r = m_reverse ? m_num_ranks - 1 - k : k;
 +        bool recovers = m_postpone && m_prac && m_prac->get_recovery_rank() == r;
-+        if (m_clk >= m_nrefi + m_off[r] && (m_clk - m_off[r]) % m_nrefi == 0) {
++        bool due = m_random_each ? m_clk == m_due[r] : m_clk >= m_nrefi + m_off[r] && (m_clk - m_off[r]) % m_nrefi == 0;
++        if (due) {
++          if (m_random_each) m_due[r] = (m_clk / m_nrefi + 1) * m_nrefi + m_rng() % m_nrefi;
 +          m_held[r]++;
 +          if (recovers) s_postponed++;
 +          s_max_held = std::max(s_max_held, m_held[r]);

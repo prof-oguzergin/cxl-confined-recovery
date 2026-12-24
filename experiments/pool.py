@@ -49,7 +49,8 @@ MemorySystem:
 PAGES = {"own rank": ", force_ppn_mask: {mask}, force_ppn_val: 1", "interleaved": "", "shared rank, own bank": ", force_ppn_mask: 49, force_ppn_val: 16"}
 RULES = {"shared queue": ["maint_target"], "postponed": ["maint_target", "maint_postpone"], "per rank": ["maint_per_rank"], "all reads wait": ["maint_strict"], "all reads wait, postponed": ["maint_strict", "maint_postpone"]}
 # When the refreshes of the two ranks come due. A number is the time from the sender's to the receiver's, in percent of a refresh interval.
-REFRESH = {"sender first": "", "receiver first": ", reverse: true", "half an interval apart": ", stagger: true", "random": ", phase_seed: {seed}"}
+REFRESH = {"sender first": "", "receiver first": ", reverse: true", "half an interval apart": ", stagger: true", "random": ", phase_seed: {seed}",
+           "each at random": ", phase_seed: {seed}, random_each: true"}
 # Rows close after cap reads: the last read also closes the row, or a separate precharge does, which waits in the queue of the refreshes. Or they stay open.
 ROWS = {"attached precharge": "ClosedRowPolicy, cap: {cap}, auto_precharge: true", "separate precharges": "ClosedRowPolicy, cap: {cap}", "stay open": "OpenRowPolicy"}
 # Mean of the exponential delay of every read, then the rare events: (share of reads, mean of a further exponential delay) or (mean gap, length) of pauses; ns

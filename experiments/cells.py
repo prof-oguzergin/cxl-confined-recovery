@@ -56,6 +56,8 @@ rules("rare long delays", **{**BUSY, "jitter": "rare long delays"})
 rules("pauses of 2.5 us", **{**BUSY, "jitter": "pauses of 2.5 us"})
 rules("receiver's refresh first", refresh="receiver first", **BUSY)
 rules("random refresh times", refresh="random", **BUSY)
+rules("every refresh at a random time", refresh="each at random", **BUSY)
+rules("every refresh at a random time, 500 us per bit", refresh="each at random", **LONG(500))
 rules("same-bank refresh", same_bank_refresh=True, **BUSY)
 rules("rows stay open", **OPEN, **BUSY)
 # With PRAC off, the next two equal the busy receiver host
@@ -65,6 +67,7 @@ rules("back-off threshold 1024, 500 us per bit", threshold=1024, **LONG(500))
 # Separate precharges close the rows
 rules("separate precharges", **SEPARATE, **BUSY)
 rules("separate precharges, random refresh times", refresh="random", **SEPARATE, **BUSY)
+rules("separate precharges, every refresh at a random time", refresh="each at random", **SEPARATE, **BUSY)
 LEAKY = dict(shared="all reads wait", postponed="all reads wait, postponed", **SEPARATE)
 CAP, PAIRS = dict(cap=16, sender="two rows"), dict(refresh_pairs=True)     # rows close after 16 reads, so the sender alternates between two rows
 rules("LeakyHammer's controller, 4 reads", **LEAKY, **BUSY)
