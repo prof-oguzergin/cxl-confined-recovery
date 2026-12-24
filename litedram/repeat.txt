@@ -1,0 +1,5 @@
+{"mode": "on", "period": 900, "seed": 3, "tREFI_us": 7.82, "tRFC_ns": 320, "reads": 109465, "refreshes": 255, "during": 49, "longest_ns": [1890, 1900, 2000, 2010, 2030, 2030, 2040, 2050, 2120, 2150, 2350, 2390]}
+{"mode": "on", "period": 1237, "seed": 1, "tREFI_us": 7.82, "tRFC_ns": 320, "reads": 104154, "refreshes": 255, "during": 46, "longest_ns": [1930, 1930, 1960, 1980, 2080, 2100, 2230, 2330, 2390, 2400, 2410, 2450]}
+{"mode": "on", "period": 1237, "seed": 2, "tREFI_us": 7.82, "tRFC_ns": 320, "reads": 104883, "refreshes": 255, "during": 44, "longest_ns": [1850, 1930, 1990, 1990, 1990, 2040, 2060, 2160, 2200, 2280, 2390, 2440]}
+{"mode": "on", "period": 1800, "seed": 4, "tREFI_us": 7.82, "tRFC_ns": 320, "reads": 102459, "refreshes": 255, "during": 19, "longest_ns": [1380, 1420, 1420, 1440, 1460, 1510, 1550, 1760, 1840, 2020, 2100, 2350]}
+{"mode": "off", "period": 1237, "seed": 1, "tREFI_us": 7.82, "tRFC_ns": 320, "reads": 92364, "refreshes": 255, "during": 0, "longest_ns": [530, 530, 530, 530, 540, 540, 540, 540, 600, 600, 600, 600]}

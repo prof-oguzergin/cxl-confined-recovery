@@ -1,0 +1,1054 @@
+diff --git a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/plugin/prac/prac.cpp b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/plugin/prac/prac.cpp
+index deff8de..aac32bb 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/plugin/prac/prac.cpp
++++ b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/plugin/prac/prac.cpp
+@@ -42,8 +42,18 @@ private:
+ 
+     bool m_debug = false;
+     bool m_random_reset = false;
++    bool m_confine = false;
+ 
+     uint64_t s_num_recovery = 0;
++    int s_max_count = 0;            // highest activation count any row reached
++    bool m_confine_bank = false;
++    bool m_confine_one = false;     // recover only the bank that raised the alert
++    int m_recovery_bg = -1;
++    int m_recovery_rank = -1;       // rank that raised the current alert, if recoveries are confined
++    int m_recovery_bank = -1;       // same for the bank; -1: the whole rank recovers
++    int m_ref_mit = 0;              // proactive mitigation at every n-th refresh of a rank; 0: never
++    std::vector<int> m_ref_n = std::vector<int>(8, 0);
++    uint64_t s_ref_mit = 0;
+ 
+ public:
+     void init() override { 
+@@ -53,6 +63,10 @@ public:
+         m_abo_act_ns = param<int>("abo_act_ns").default_val(180);
+         m_abo_thresh = param<int>("abo_threshold").default_val(512);
+         m_random_reset = param<bool>("random_reset").default_val(false);
++        m_confine = param<bool>("confine").default_val(false);
++        m_ref_mit = param<int>("ref_mitigate").default_val(0);
++        m_confine_bank = param<bool>("confine_bank").default_val(false);
++        m_confine_one = param<bool>("confine_one").default_val(false);
+     }
+ 
+     void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
+@@ -65,9 +79,12 @@ public:
+         m_bank_counters.reserve(m_cfg.m_num_banks);
+         for (int i = 0; i < m_cfg.m_num_banks; i++) {
+             m_bank_counters.emplace_back(i, m_cfg, m_is_abo_needed, m_abo_thresh, m_random_reset, m_debug);
++            m_bank_counters.back().m_max_count = &s_max_count;
+         }
+ 
+         register_stat(s_num_recovery).name("prac_num_recovery");
++        register_stat(s_max_count).name("prac_max_count");
++        register_stat(s_ref_mit).name("prac_ref_mitigations");
+     }
+ 
+     void update(bool request_found, ReqBuffer::iterator& req_it) override {
+@@ -90,6 +107,10 @@ public:
+             for (int i = 0; i < m_cfg.m_num_banks_per_rank; i++) {
+                 m_bank_counters[offset + i].on_request(req);
+             }
++            if (m_ref_mit > 0 && req.command == m_cfg.m_dram->m_commands("REFab") && ++m_ref_n[req.addr_vec[m_cfg.m_rank_level]] % m_ref_mit == 0) {
++                for (int i = 0; i < m_cfg.m_num_banks_per_rank; i++) m_bank_counters[offset + i].process_rfm(req);
++                s_ref_mit++;
++            }
+             req.addr_vec[m_cfg.m_bank_level] = -1;
+         }
+         else if (has_bankgroup_wildcard) { // All BG, Single Bank
+@@ -124,6 +145,7 @@ public:
+         auto cmd_rfmab = m_cfg.m_dram->m_commands("RFMab");
+         auto cmd_rfmsb = m_cfg.m_dram->m_commands("RFMsb");
+         auto cmd_act = m_cfg.m_dram->m_commands("ACT");
++        auto cmd_vrr = m_cfg.m_dram->m_commands("VRR");
+         auto cur_state = m_state;
+         switch(m_state) {
+         case ABOState::NORMAL:
+@@ -134,6 +156,16 @@ public:
+                 m_state = ABOState::PRE_RECOVERY;
+                 m_abo_recovery_start = m_clk + m_abo_act_cycles;
+                 s_num_recovery++;
++                m_recovery_rank = -1;
++                if (m_confine) {
++                    for (int i = 0; i < m_cfg.m_num_banks; i++) {
++                        if (!m_bank_counters[i].is_critical()) continue;
++                        m_recovery_rank = i / m_cfg.m_num_banks_per_rank;
++                        m_recovery_bank = (m_confine_bank || m_confine_one) ? i % m_cfg.m_num_banks_per_bankgroup : -1;
++                        m_recovery_bg = m_confine_one ? i % m_cfg.m_num_banks_per_rank / m_cfg.m_num_banks_per_bankgroup : -1;
++                        break;
++                    }
++                }
+             }
+             break;
+         case ABOState::PRE_RECOVERY:
+@@ -145,12 +177,12 @@ public:
+             if (m_clk == m_abo_recovery_start) {
+                 m_state = ABOState::RECOVERY;
+                 m_abo_recovery_start = std::numeric_limits<Clk_t>::max();
+-                m_abo_recov_rem_refs = m_abo_recovery_refs * m_cfg.m_num_ranks;
++                m_abo_recov_rem_refs = m_abo_recovery_refs * ((m_confine && m_recovery_rank >= 0) ? 1 : m_cfg.m_num_ranks);
+             }
+             break;
+         case ABOState::RECOVERY:
+             if (request_found && (req.command == cmd_rfmab ||
+-                req.command == cmd_rfmsb)) {
++                req.command == cmd_rfmsb || req.command == cmd_vrr)) {
+                 m_abo_recov_rem_refs--;
+                 if (!m_abo_recov_rem_refs) {
+                     m_state = ABOState::DELAY;
+@@ -167,6 +199,7 @@ public:
+                         m_is_abo_needed |= m_bank_counters[i].is_critical();
+                     }
+                     m_state = ABOState::NORMAL;
++                    m_recovery_rank = -1;
+                 }
+             }
+             break;
+@@ -188,9 +221,22 @@ public:
+         return m_state;
+     }
+ 
++    int get_recovery_bankgroup() override {
++        return m_recovery_bg;
++    }
++
++    int get_recovery_bank() override {
++        return m_recovery_bank;
++    }
++
++    int get_recovery_rank() override {
++        return m_recovery_rank;
++    }
++
+ private:
+     class PerBankCounters {
+     public: 
++        int* m_max_count = nullptr;
+         PerBankCounters(int bank_id, DeviceConfig& cfg, bool& is_abo_needed, int alert_thresh, bool random_reset, bool debug)
+         : m_bank_id(bank_id), m_cfg(cfg), m_is_abo_needed(is_abo_needed),
+         m_alert_thresh(alert_thresh), m_random_reset(random_reset), m_debug(debug) {
+@@ -215,7 +261,8 @@ private:
+                 // TODO: We should process PREs? Doesn't really change the results though.
+                 {std::string("ACT"), std::bind(&PerBankCounters::process_act, this, std::placeholders::_1)},
+                 {std::string("RFMab"), std::bind(&PerBankCounters::process_rfm, this, std::placeholders::_1)},
+-                {std::string("RFMsb"), std::bind(&PerBankCounters::process_rfm, this, std::placeholders::_1)}
++                {std::string("RFMsb"), std::bind(&PerBankCounters::process_rfm, this, std::placeholders::_1)},
++                {std::string("VRR"), std::bind(&PerBankCounters::process_rfm, this, std::placeholders::_1)}
+             };
+             for (auto& h : handlers) {
+                 if (!dram->m_commands.contains(h.cmd_name)) {
+@@ -235,6 +282,25 @@ private:
+             return m_critical_rows.size() > 0;
+         }
+ 
++        void process_rfm(const Request& req) {
++            auto act_max = std::max_element(m_counters.begin(), m_counters.end(),
++                [] (const std::pair<int, uint32_t>& p1, const std::pair<int, uint32_t>& p2) {
++                    return p1.second < p2.second;
++                });
++            if (act_max == m_counters.end()) {
++                if (m_debug) {
++                    std::printf("[PRAC] [%d] [RFM] No critical row.\n", m_bank_id);
++                }
++                return;
++            }
++            if (m_debug) {
++                std::printf("[PRAC] [%d] [RFM] Row: %d Act: %u\n",
++                    m_bank_id, act_max->first, m_counters[act_max->first]);
++            }
++            m_counters[act_max->first] = init_counter_value();
++            m_critical_rows.erase(act_max->first);
++        }
++
+     private:
+         struct CommandHandler {
+             std::string cmd_name;
+@@ -266,6 +332,7 @@ private:
+                 m_counters[row_addr] = init_counter_value();
+             }
+             m_counters[row_addr]++;
++            if (m_max_count) *m_max_count = std::max(*m_max_count, (int) m_counters[row_addr]);
+             if (m_debug) {
+                 std::printf("[PRAC] [%d] [ACT] Row: %d Act: %u\n",
+                     m_bank_id, row_addr, m_counters[row_addr]);
+@@ -276,24 +343,6 @@ private:
+             }
+         }
+ 
+-        void process_rfm(const Request& req) {
+-            auto act_max = std::max_element(m_counters.begin(), m_counters.end(),
+-                [] (const std::pair<int, uint32_t>& p1, const std::pair<int, uint32_t>& p2) {
+-                    return p1.second < p2.second;
+-                });
+-            if (act_max == m_counters.end()) {
+-                if (m_debug) {
+-                    std::printf("[PRAC] [%d] [RFM] No critical row.\n", m_bank_id);
+-                }
+-                return;
+-            }
+-            if (m_debug) {
+-                std::printf("[PRAC] [%d] [RFM] Row: %d Act: %u\n",
+-                    m_bank_id, act_max->first, m_counters[act_max->first]);
+-            }
+-            m_counters[act_max->first] = init_counter_value();
+-            m_critical_rows.erase(act_max->first);
+-        }
+     };  // class PerBankCounters
+ 
+ };      // class PRAC
+diff --git a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/plugin/prac/prac.h b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/plugin/prac/prac.h
+index 54fd2f1..559506a 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/plugin/prac/prac.h
++++ b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/plugin/prac/prac.h
+@@ -23,6 +23,9 @@ public:
+     virtual Clk_t next_recovery_cycle() = 0;
+     virtual int get_num_abo_recovery_refs() = 0;
+     virtual ABOState get_state() = 0;
++    virtual int get_recovery_rank() { return -1; }  // rank a confined recovery is limited to; -1: none
++    virtual int get_recovery_bankgroup() { return -1; }  // -1: that bank of every bank group
++    virtual int get_recovery_bank() { return -1; }  // bank within the bank groups; -1: the whole rank
+ 
+     void init_dram_params(IDRAM* dram) {
+         auto write_to_pre_timing = _CYCLES("nCWL") + _CYCLES("nBL") + _CYCLES("nWR");
+@@ -31,6 +34,7 @@ public:
+         cmd_to_min_cycles[_COMMAND("ACT")] = write_cycles; // TODO: Slightly overshooting reads here
+         cmd_to_min_cycles[_COMMAND("RD")] = _CYCLES("nRTP") + _CYCLES("nRP");
+         cmd_to_min_cycles[_COMMAND("WR")] = write_to_pre_timing + _CYCLES("nRP");
++        cmd_to_min_cycles[_COMMAND("VRR")] = _CYCLES("nVRR");
+         cmd_to_min_cycles[_COMMAND("RFMsb")] = _CYCLES("nRFMsb");
+         cmd_to_min_cycles[_COMMAND("RFMab")] = _CYCLES("nRFM1");
+         cmd_to_min_cycles[_COMMAND("REFsb")] = _CYCLES("nRFCsb");
+diff --git a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/prac_dram_controller.cpp b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/prac_dram_controller.cpp
+index cf1cdca..bb9dc36 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/prac_dram_controller.cpp
++++ b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/prac_dram_controller.cpp
+@@ -42,6 +42,28 @@ private:
+     // std::vector<int> s_core_row_misses;
+     // std::vector<int> s_core_row_conflicts;
+ 
++    bool m_rank_confine = false;    // confine a recovery to the rank (or same-numbered banks) that raised the alert
++    int  m_periodic_rfm = 0;        // fixed-rate RFM: cycles between RFMab commands to every rank; 0: off
++    // Order of refreshes and precharges while a recovery is confined. The names in quotes are those of the paper.
++    // Without any of these options (not in the paper), requests for the recovering rank are passed over.
++    bool m_maint_strict = false;    // "all reads wait": a command that cannot issue stops the reads of every rank
++    bool m_maint_target = false;    // "shared queue": a waiting command stops only reads of the banks that it needs (Ramulator2 6a0fdc1)
++    bool m_maint_bypass = false;    // not in the paper: the first command holds back only reads of its own rank
++    bool m_maint_per_rank = false;  // "per rank": one queue per rank; a waiting command stops the reads of its rank
++    // "postponed": from the alert to the end of the recovery, refreshes of the recovering rank (and precharges that
++    // must wait for the recovery) are set aside; they return to the end of the queue when the recovery is over.
++    bool m_maint_postpone = false;
++    std::vector<Request> m_aside;
++    int m_busy_rank = -1; Clk_t m_busy_until = 0;
++    int s_aside = 0;
++    std::vector<Clk_t> s_ref_wait = std::vector<Clk_t>(8, 0);   // longest time from the due time of a refresh to its start
++    std::vector<bool> m_blk;        // ranks whose reads wait for maintenance in this cycle
++    // Cycles without a command in which a ready read of core 0 waits for maintenance of the other rank,
++    // split by whether a refresh for the reader's own rank is queued. *max: longest run of such cycles.
++    int s_hold_ref = 0, s_hold_pre = 0, s_hold_refmax = 0, s_hold_premax = 0, m_run_ref = 0, m_run_pre = 0;
++    int s_periodic = 0;
++    std::vector<int> s_reads;       // DRAM reads, [core * 4 + rank]
++
+     int s_num_row_hits = 0;
+     int s_num_row_misses = 0;
+     int s_num_row_conflicts = 0;
+@@ -54,6 +76,13 @@ public:
+         m_invalidate_ctr = 0;
+         m_wr_low_watermark =  param<float>("wr_low_watermark").desc("Threshold for switching back to read mode.").default_val(0.2f);
+         m_wr_high_watermark = param<float>("wr_high_watermark").desc("Threshold for switching to write mode.").default_val(0.8f);
++        m_rank_confine = param<bool>("rank_confine").default_val(false);
++        m_periodic_rfm = param<int>("periodic_rfm").default_val(0);
++        m_maint_per_rank = param<bool>("maint_per_rank").default_val(false);
++        m_maint_bypass = param<bool>("maint_bypass").default_val(false);
++        m_maint_strict = param<bool>("maint_strict").default_val(false);
++        m_maint_target = param<bool>("maint_target").default_val(false);
++        m_maint_postpone = param<bool>("maint_postpone").default_val(false);
+ 
+         m_scheduler = create_child_ifce<IBHScheduler>();
+         m_refresh = create_child_ifce<IRefreshManager>();
+@@ -111,6 +140,15 @@ public:
+ 
+         m_priority_buffer.max_size = INT_MAX;
+ 
++        s_reads.resize(12, 0);
++        register_stat(s_aside).name("maintenance_set_aside");
++        for (int i = 0; i < 2; i++) register_stat(s_ref_wait[i]).name("refresh_wait_max_rank{}", i);
++        register_stat(s_periodic).name("periodic_rfm_sent");
++        register_stat(s_hold_ref).name("hold_own_refresh_cycles");
++        register_stat(s_hold_pre).name("hold_no_refresh_cycles");
++        register_stat(s_hold_refmax).name("hold_own_refresh_max");
++        register_stat(s_hold_premax).name("hold_no_refresh_max");
++        for (int i = 0; i < 12; i++) register_stat(s_reads[i]).name("reads_core{}_rank{}", i / 4, i % 4);
+         register_stat(s_num_row_hits).name("controller_num_row_hits");
+         register_stat(s_num_row_misses).name("controller_num_row_misses");
+         register_stat(s_num_row_conflicts).name("controller_num_row_conflicts");
+@@ -155,6 +193,7 @@ public:
+         req.final_command = m_dram->m_request_translations(req.type_id);
+ 
+         bool is_success = false;
++        req.arrive = m_clk;
+         is_success = m_priority_buffer.enqueue(req);
+         return is_success;
+     }
+@@ -165,29 +204,92 @@ public:
+         serve_completed_reads();
+ 
+         m_refresh->tick();
++        if (m_periodic_rfm > 0 && m_clk % m_periodic_rfm == 0) {
++            for (int r = 0; r < m_dram->get_level_size("rank"); r++) {
++                Request q(m_rfmab_template->addr_vec, m_dram->m_requests("rfm"));
++                q.addr_vec[m_rank_addr_idx] = r;
++                if (!priority_send(q)) throw std::runtime_error("periodic rfm");
++                s_periodic++;
++            }
++        }
+         m_scheduler->tick();
+ 
+         // Do we need to setup for the ABO recovery period?
+         bool is_recovery_starting = m_prac->next_recovery_cycle() - m_clk <= m_dram->m_timing_vals("nRP") + 5;
+         bool is_recovery_setup = m_prac_buffer.size() != 0;
+-        if (is_recovery_starting && !is_recovery_setup) {
++        if (is_recovery_starting && !is_recovery_setup && m_rank_confine && m_prac->get_recovery_bank() >= 0) {
++            for (int i = 0; i < m_prac->get_num_abo_recovery_refs(); i++) {
++                Request q(m_rfmab_template->addr_vec, m_dram->m_requests("same-bank-rfm"));
++                q.final_command = q.command = m_dram->m_commands("RFMsb");
++                q.addr_vec[m_rank_addr_idx] = m_prac->get_recovery_rank();
++                q.addr_vec[m_bank_addr_idx] = m_prac->get_recovery_bank();
++                if (m_prac->get_recovery_bankgroup() >= 0) {     // one bank only: a command that occupies this bank for nVRR
++                    q.type_id = m_dram->m_requests("victim-row-refresh");
++                    q.final_command = q.command = m_dram->m_commands("VRR");
++                    q.addr_vec[m_dram->m_levels("bankgroup")] = m_prac->get_recovery_bankgroup();
++                }
++                m_prac_buffer.enqueue(q);
++            }
++        } else if (is_recovery_starting && !is_recovery_setup) {
++            int abo_rk = m_prac->get_recovery_rank();
++            bool confine = m_rank_confine && abo_rk >= 0;
+             for (int i = 0; i < m_dram->get_level_size("rank"); i++) {
++                if (confine && i != abo_rk) continue;
+                 m_prea_template->addr_vec[m_dram->m_levels("rank")] = i;
+                 m_prac_buffer.enqueue(*m_prea_template);
+             }
+             for (int i = 0; i < m_prac->get_num_abo_recovery_refs(); i++) {
+                 // Alternate ranks, as PRIO/PRAC queue is served FCFS
+                 for (int j = 0; j < m_dram->get_level_size("rank"); j++) {
++                    if (confine && j != abo_rk) continue;
+                     m_rfmab_template->addr_vec[m_dram->m_levels("rank")] = j;
+                     m_prac_buffer.enqueue(*m_rfmab_template);
+                 }
+             }
+         }
+ 
++        if (m_maint_postpone) postpone_maintenance();
++
+         // Try to find a request to serve.
+         ReqBuffer::iterator req_it;
+         ReqBuffer* buffer = nullptr;
+-        bool request_found = schedule_request(req_it, buffer);
++        bool request_found = (m_maint_per_rank || m_maint_bypass || (m_rank_confine && m_prac->get_recovery_rank() >= 0))
++                             ? schedule_confined(req_it, buffer) : schedule_request(req_it, buffer);
++
++        // Reads of core 0 whose own rank's or bank's maintenance is stuck behind the maintenance of the recovering rank
++        if (int rr = m_prac->get_recovery_rank(); rr >= 0 && (m_prac->get_state() == IPRAC::ABOState::PRE_RECOVERY || m_prac->get_state() == IPRAC::ABOState::RECOVERY)) {
++            m_busy_rank = rr; m_busy_until = m_clk + m_dram->m_timing_vals("nRFM1");      // as in postpone_maintenance
++        }
++        if (m_maint_target && m_priority_buffer.size() != 0 && m_clk < m_busy_until && m_priority_buffer.begin()->addr_vec[m_rank_addr_idx] == m_busy_rank && !(request_found && buffer == &m_priority_buffer))
++            for (auto& q : m_read_buffer) if (q.source_id == 0 && confined_ok(q, false) && reserved(q)) {
++                bool ref = false;
++                for (auto& a : m_priority_buffer) if (a.addr_vec[m_bank_addr_idx] == -1 && a.addr_vec[m_rank_addr_idx] == q.addr_vec[m_rank_addr_idx]) ref = true;
++                q.scratchpad[ref ? 2 : 3]++;
++            }
++
++        if (static FILE* hl = std::getenv("POOL_HOLD_LOG") ? std::fopen(std::getenv("POOL_HOLD_LOG"), "w") : nullptr; hl) {
++            bool st = false;
++            if (m_maint_target && m_priority_buffer.size() != 0 && m_clk < m_busy_until && m_priority_buffer.begin()->addr_vec[m_rank_addr_idx] == m_busy_rank && !(request_found && buffer == &m_priority_buffer))
++                for (auto& a : m_priority_buffer) if (a.addr_vec[m_bank_addr_idx] == -1 && a.addr_vec[m_rank_addr_idx] != m_busy_rank) st = true;
++            static bool was = false;
++            if (st != was) { std::fprintf(hl, "%ld\n", (long) m_clk); std::fflush(hl); was = st; }
++        }
++
++        // No command this cycle: does a ready read of core 0 wait for the other rank's maintenance?
++        bool hold = false;
++        if (!request_found && m_priority_buffer.size() != 0) {
++            int hr = m_priority_buffer.begin()->addr_vec[m_rank_addr_idx];
++            for (auto it = m_read_buffer.begin(); it != m_read_buffer.end() && !hold; it++) {
++                if (it->source_id != 0 || it->addr_vec[m_rank_addr_idx] == hr) continue;
++                hold = m_dram->check_ready(m_dram->get_preq_command(it->final_command, it->addr_vec), it->addr_vec);
++            }
++        }
++        if (hold) {
++            bool ref = false; int hr = m_priority_buffer.begin()->addr_vec[m_rank_addr_idx];
++            for (auto& a : m_priority_buffer) if (a.addr_vec[m_rank_addr_idx] != hr && a.addr_vec[m_bank_addr_idx] == -1) ref = true;
++            if (ref) { s_hold_ref++; s_hold_refmax = std::max(s_hold_refmax, ++m_run_ref); m_run_pre = 0; }
++            else { s_hold_pre++; s_hold_premax = std::max(s_hold_premax, ++m_run_pre); m_run_ref = 0; }
++        } else { m_run_ref = 0; m_run_pre = 0; }
+ 
+         // RowPolicy
+         m_rowpolicy->update(request_found, req_it);
+@@ -200,10 +302,14 @@ public:
+         // Issue the commands to serve the request
+         if (request_found) {
+             m_dram->issue_command(req_it->command, req_it->addr_vec);
++            if (req_it->command == req_it->final_command && m_dram->m_command_meta(req_it->command).is_refreshing && buffer == &m_priority_buffer) {
++                auto& w = s_ref_wait[req_it->addr_vec[m_rank_addr_idx]]; w = std::max(w, m_clk - req_it->arrive);
++            }
+ 
+             // If we are issuing the last command, set depart clock cycle and move the request to the pending queue
+             if (req_it->command == req_it->final_command) {
+                 if (req_it->type_id == Request::Type::Read) {
++                    if (req_it->source_id >= 0 && req_it->source_id < 3) s_reads[req_it->source_id * 4 + req_it->addr_vec[m_rank_addr_idx]]++;
+                     req_it->depart = m_clk + m_dram->m_read_latency;
+                     pending.push_back(*req_it);
+                 }
+@@ -270,6 +376,115 @@ private:
+         * @brief    Helper function to find a request to schedule from the buffers.
+         * 
+         */
++    void postpone_maintenance() {
++        int rr = m_prac->get_recovery_rank();
++        auto st = m_prac->get_state();
++        if (rr >= 0 && (st == IPRAC::ABOState::PRE_RECOVERY || st == IPRAC::ABOState::RECOVERY)) {
++            m_busy_rank = rr;       // the state leaves RECOVERY when the last command is issued; that command lasts nRFM1
++            m_busy_until = m_clk + m_dram->m_timing_vals("nRFM1");
++        }
++        if (m_clk < m_busy_until) {
++            for (auto it = m_priority_buffer.begin(); it != m_priority_buffer.end();) {
++                bool own = it->addr_vec[m_rank_addr_idx] == m_busy_rank;
++                bool all_banks = it->addr_vec[m_bank_addr_idx] == -1;
++                if (own) it->command = m_dram->get_preq_command(it->final_command, it->addr_vec);
++                if (own && (all_banks || !confined_ok(*it, false))) {
++                    m_aside.push_back(*it); s_aside++;
++                    it = m_priority_buffer.buffer.erase(it);
++                } else it++;
++            }
++        } else if (!m_aside.empty()) {
++            for (auto& q : m_aside) m_priority_buffer.enqueue(q);
++            m_aside.clear();
++        }
++    }
++
++    bool closes_active(const Request& r) {
++        if (!m_dram->m_command_meta(r.command).is_closing) return false;
++        for (auto& a : m_active_buffer) {
++            bool match = true;
++            for (int i = 0; i < m_bank_addr_idx + 1; i++) {
++                if (a.addr_vec[i] != r.addr_vec[i] && a.addr_vec[i] != -1 && r.addr_vec[i] != -1) { match = false; break; }
++            }
++            if (match) return true;
++        }
++        return false;
++    }
++
++    // As mark_reserved_banks in Ramulator2 6a0fdc1: does waiting maintenance target the bank of this request (-1: all)?
++    bool reserved(const Request& r) {
++        for (auto& a : m_priority_buffer) {
++            bool match = true;
++            for (int i = 0; i < m_bank_addr_idx + 1; i++) {
++                if (a.addr_vec[i] != r.addr_vec[i] && a.addr_vec[i] != -1 && r.addr_vec[i] != -1) { match = false; break; }
++            }
++            if (match) return true;
++        }
++        return false;
++    }
++
++    // While a recovery is confined, requests for the recovering rank (or bank) wait; the others may proceed.
++    bool confined_ok(const Request& r, bool is_active) {
++        if (r.addr_vec[m_rank_addr_idx] != m_prac->get_recovery_rank()) return true;
++        int rb = m_prac->get_recovery_bank(), b = r.addr_vec[m_bank_addr_idx];
++        if (rb >= 0 && b >= 0 && b != rb) return true;
++        int rg = m_prac->get_recovery_bankgroup(), g = r.addr_vec[m_dram->m_levels("bankgroup")];
++        if (rg >= 0 && b >= 0 && g >= 0 && g != rg) return true;
++        if (!is_active && m_prac_buffer.size() != 0) return false;
++        return m_clk + m_prac->min_cycles_with_preall(r) < m_prac->next_recovery_cycle();
++    }
++
++    bool pick_confined(ReqBuffer& buf, bool is_active, ReqBuffer::iterator& out) {
++        bool found = false;
++        for (auto it = buf.begin(); it != buf.end(); it++) {
++            it->command = m_dram->get_preq_command(it->final_command, it->addr_vec);
++            if (!confined_ok(*it, is_active) || !m_dram->check_ready(it->command, it->addr_vec)) continue;
++            if (!is_active && closes_active(*it)) continue;
++            if (!is_active && m_maint_target && reserved(*it)) continue;
++            if (!is_active && (m_maint_per_rank || m_maint_bypass) && m_blk[it->addr_vec[m_rank_addr_idx]]) continue;
++            if (!found || it->arrive < out->arrive) { out = it; found = true; }
++        }
++        return found;
++    }
++
++    bool schedule_confined(ReqBuffer::iterator& req_it, ReqBuffer*& req_buffer) {
++        if (pick_confined(m_active_buffer, true, req_it)) { req_buffer = &m_active_buffer; return true; }
++        if (m_prac_buffer.size() != 0) {
++            auto it = m_prac_buffer.begin();
++            it->command = m_dram->get_preq_command(it->final_command, it->addr_vec);
++            bool early = (it->command == m_dram->m_commands("RFMab") || it->command == m_dram->m_commands("RFMsb") || it->command == m_dram->m_commands("VRR")) && m_prac->get_state() == IPRAC::ABOState::PRE_RECOVERY;
++            if (!early && !closes_active(*it) && m_dram->check_ready(it->command, it->addr_vec)) {
++                req_it = it; req_buffer = &m_prac_buffer; return true;
++            }
++        }
++        m_blk.assign(m_dram->get_level_size("rank"), false);
++        // Refreshes and precharges, in the order set by the maint_* parameters.
++        for (auto it = m_priority_buffer.begin(); it != m_priority_buffer.end(); it++) {
++            it->command = m_dram->get_preq_command(it->final_command, it->addr_vec);
++            if (m_maint_target) {
++                if (!confined_ok(*it, false) || closes_active(*it) || !m_dram->check_ready(it->command, it->addr_vec)) break;
++                req_it = it; req_buffer = &m_priority_buffer; return true;
++            }
++            if (!confined_ok(*it, false)) { if (m_maint_strict) return false; if (m_maint_per_rank) m_blk[it->addr_vec[m_rank_addr_idx]] = true; continue; }
++            int rk = it->addr_vec[m_rank_addr_idx];
++            if (m_maint_per_rank && m_blk[rk]) continue;
++            if (closes_active(*it) || !m_dram->check_ready(it->command, it->addr_vec)) {
++                if (!m_maint_per_rank && !m_maint_bypass) return false;
++                m_blk[rk] = true; if (m_maint_bypass) break; continue;
++            }
++            req_it = it; req_buffer = &m_priority_buffer; return true;
++        }
++        set_write_mode();
++        auto& buffer = m_is_write_mode ? m_write_buffer : m_read_buffer;
++        if (!pick_confined(buffer, false, req_it)) return false;
++        req_buffer = &buffer;
++        auto& meta = m_dram->m_command_meta(req_it->command);
++        if (meta.is_accessing) s_num_row_hits++;
++        if (meta.is_opening) s_num_row_misses++;
++        if (meta.is_closing) s_num_row_conflicts++;
++        return true;
++    }
++
+     bool schedule_request(ReqBuffer::iterator& req_it, ReqBuffer*& req_buffer) {
+         bool request_found = false;
+         Clk_t next_recovery_clk = m_prac->next_recovery_cycle();
+@@ -306,7 +521,8 @@ private:
+ 
+                 bool fits = m_clk + m_prac->min_cycles_with_preall(req_it) < next_recovery_clk;
+                 request_found = fits && m_dram->check_ready(req_it->command, req_it->addr_vec);
+-                if (!request_found & m_priority_buffer.size() != 0) {
++                if (request_found && m_maint_target && closes_active(*req_it)) request_found = false;
++                if (!request_found && !m_maint_target) {
+                     return false;
+                 }
+             }
+@@ -316,7 +532,15 @@ private:
+                 // Query the write policy to decide which buffer to serve
+                 set_write_mode();
+                 auto& buffer = m_is_write_mode ? m_write_buffer : m_read_buffer;
+-                if (req_it = m_scheduler->get_best_request(buffer); req_it != buffer.end()) {
++                if (m_maint_target) {
++                    for (auto it = buffer.begin(); it != buffer.end(); it++) {
++                        it->command = m_dram->get_preq_command(it->final_command, it->addr_vec);
++                        if (reserved(*it) || closes_active(*it) || !m_dram->check_ready(it->command, it->addr_vec)) continue;
++                        bool fits = m_clk + m_prac->min_cycles_with_preall(it) < next_recovery_clk;
++                        if (fits && (!request_found || it->arrive < req_it->arrive)) { req_it = it; request_found = true; req_buffer = &buffer; }
++                    }
++                }
++                else if (req_it = m_scheduler->get_best_request(buffer); req_it != buffer.end()) {
+                     bool fits = m_clk + m_prac->min_cycles_with_preall(req_it) < next_recovery_clk;
+                     request_found = fits && m_dram->check_ready(req_it->command, req_it->addr_vec);
+                     req_buffer = &buffer;
+diff --git a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/refresh/all_bank_refresh.cpp b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/refresh/all_bank_refresh.cpp
+index cf27477..29a5556 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/refresh/all_bank_refresh.cpp
++++ b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/refresh/all_bank_refresh.cpp
+@@ -1,8 +1,12 @@
++#include <algorithm>
++#include <random>
+ #include <vector>
+ 
+ #include "base/base.h"
++#include "dram_controller/bh_controller.h"
+ #include "dram_controller/controller.h"
+ #include "dram_controller/refresh.h"
++#include "dram_controller/impl/plugin/prac/prac.h"
+ 
+ namespace Ramulator {
+ 
+@@ -19,10 +23,26 @@ class AllBankRefresh : public IRefreshManager, public Implementation {
+     int m_nrefi = -1;
+     int m_ref_req_id = -1;
+     Clk_t m_next_refresh_cycle = -1;
++    bool m_stagger = false;
++    bool m_reverse = false;
++    int  m_shift = 0;                // refresh of rank 1 this many percent of an interval after rank 0
++    int  m_phase_seed = -1;         // >= 0: every rank gets its own random refresh phase
++    int m_split = 1;                // > 1: same-bank refreshes, this many per interval and rank
++    bool m_postpone = false;        // a refresh that comes due while its rank recovers is queued only after the recovery
++    std::vector<Clk_t> m_off;       // refresh phase of each rank
++    std::vector<int> m_held;        // postponed refreshes of each rank
++    IPRAC* m_prac = nullptr;
++    int s_postponed = 0, s_max_held = 0;
+ 
+   public:
+     void init() override { 
+       m_ctrl = cast_parent<IDRAMController>();
++      m_stagger = param<bool>("stagger").default_val(false);
++      m_reverse = param<bool>("reverse").default_val(false);
++      m_phase_seed = param<int>("phase_seed").default_val(-1);
++      m_shift = param<int>("shift_pct").default_val(0);
++      m_split = param<bool>("same_bank").default_val(false) ? 4 : 1;
++      m_postpone = param<bool>("postpone").default_val(false);
+     };
+ 
+     void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
+@@ -31,21 +51,40 @@ class AllBankRefresh : public IRefreshManager, public Implementation {
+       m_dram_org_levels = m_dram->m_levels.size();
+       m_num_ranks = m_dram->get_level_size("rank");
+ 
+-      m_nrefi = m_dram->m_timing_vals("nREFI");
+-      m_ref_req_id = m_dram->m_requests("all-bank-refresh");
++      m_nrefi = m_dram->m_timing_vals("nREFI") / m_split;
++      m_ref_req_id = m_dram->m_requests(m_split > 1 ? "same-bank-refresh" : "all-bank-refresh");
+ 
+       m_next_refresh_cycle = m_nrefi;
++
++      if (auto* c = dynamic_cast<IBHDRAMController*>(m_ctrl)) m_prac = c->get_plugin<IPRAC>();
++      m_held.assign(m_num_ranks, 0);
++      m_off.assign(m_num_ranks, 0);
++      std::mt19937_64 rng(7000 + m_phase_seed);
++      for (int r = 0; r < m_num_ranks; r++) {
++        if (m_stagger) m_off[r] = (Clk_t)(m_reverse ? m_num_ranks - 1 - r : r) * m_nrefi / m_num_ranks;
++        if (m_shift > 0 && r == 1) m_off[r] = (Clk_t)m_shift * m_nrefi / 100;
++        if (m_phase_seed >= 0) m_off[r] = rng() % m_nrefi;
++      }
++      register_stat(s_postponed).name("refresh_postponed");
++      register_stat(s_max_held).name("refresh_max_held");
+     };
+ 
+     void tick() {
+       m_clk++;
+ 
+-      if (m_clk == m_next_refresh_cycle) {
+-        m_next_refresh_cycle += m_nrefi;
+-        for (int r = 0; r < m_num_ranks; r++) {
++      for (int k = 0; k < m_num_ranks; k++) {
++        int r = m_reverse ? m_num_ranks - 1 - k : k;
++        bool recovers = m_postpone && m_prac && m_prac->get_recovery_rank() == r;
++        if (m_clk >= m_nrefi + m_off[r] && (m_clk - m_off[r]) % m_nrefi == 0) {
++          m_held[r]++;
++          if (recovers) s_postponed++;
++          s_max_held = std::max(s_max_held, m_held[r]);
++        }
++        for (; m_held[r] > 0 && !recovers; m_held[r]--) {
+           std::vector<int> addr_vec(m_dram_org_levels, -1);
+           addr_vec[0] = m_ctrl->m_channel_id;
+           addr_vec[1] = r;
++          if (m_split > 1) addr_vec[m_dram->m_levels("bank")] = (m_clk - m_off[r]) / m_nrefi % m_split;
+           Request req(addr_vec, m_ref_req_id);
+ 
+           bool is_success = m_ctrl->priority_send(req);
+diff --git a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/rowpolicy/basic_rowpolicies.cpp b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/rowpolicy/basic_rowpolicies.cpp
+index 36a94d9..c92547b 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/rowpolicy/basic_rowpolicies.cpp
++++ b/gem5/ext/ramulator2/ramulator2/src/dram_controller/impl/rowpolicy/basic_rowpolicies.cpp
+@@ -43,6 +43,8 @@ class ClosedRowPolicy : public IRowPolicy, public Implementation {
+     int s_num_close_reqs = 0;
+ 
+     std::vector<uint64_t> m_col_accesses;
++    bool m_auto = false;            // close the row with the last read (RDA) instead of a queued precharge
++    int m_RD = -1, m_RDA = -1;
+ 
+   public:
+     void init() override { };
+@@ -52,6 +54,8 @@ class ClosedRowPolicy : public IRowPolicy, public Implementation {
+       m_dram = m_ctrl->m_dram;
+ 
+       m_cap = param<int>("cap").default_val(10000000); // TODO
++      m_auto = param<bool>("auto_precharge").default_val(false);
++      m_RD = m_dram->m_commands("RD"); m_RDA = m_dram->m_commands("RDA");
+ 
+       m_rank_level = m_dram->m_levels("rank");
+       m_bankgroup_level = m_dram->m_levels("bankgroup");
+@@ -108,7 +112,11 @@ class ClosedRowPolicy : public IRowPolicy, public Implementation {
+         
+         m_col_accesses[flat_bank_id]++;
+ 
+-        if (m_col_accesses[flat_bank_id] >= m_cap) {
++        if (m_auto && m_col_accesses[flat_bank_id] >= m_cap && req_it->command == m_RD) {
++          req_it->command = req_it->final_command = m_RDA;
++          m_col_accesses[flat_bank_id] = 0;
++          s_num_close_reqs++;
++        } else if (m_col_accesses[flat_bank_id] >= m_cap) {
+           Request req(req_it->addr_vec, m_PRE_req_id);
+           m_ctrl->priority_send(req);
+           m_col_accesses[flat_bank_id] = 0;
+diff --git a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhO3.cpp b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhO3.cpp
+index b6fc143..957d2ac 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhO3.cpp
++++ b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhO3.cpp
+@@ -46,7 +46,8 @@ void BHO3::init() {
+   m_translation = create_child_ifce<ITranslation>();
+ 
+   // Create the LLC
+-  m_llc = new BHO3LLC(llc_latency, llc_capacity_per_core * m_num_cores, llc_linesize_bytes, llc_associativity, llc_num_mshr_per_core * m_num_cores, m_num_cores);
++  int llc_shares = 1; while (llc_shares < m_num_cores) llc_shares *= 2;  // keep the number of sets a power of two
++  m_llc = new BHO3LLC(llc_latency, llc_capacity_per_core * llc_shares, llc_linesize_bytes, llc_associativity, llc_num_mshr_per_core * m_num_cores, m_num_cores);
+   if (llc_deserialize) {
+     if (!std::filesystem::exists(llc_deserialization_filename)) {
+       throw std::runtime_error("LLC deserialization file not found.");
+@@ -54,6 +55,9 @@ void BHO3::init() {
+     m_llc->deserialize(llc_deserialization_filename);
+   }
+ 
++  m_llc->m_cxl.deliver = [this](Request& r) { deliver_to_core(r); };
++  bool attacker_can_flush = param<bool>("attacker_can_flush").default_val(true);
++
+   // Create the cores
+   std::cout << "Trace ID - Name Mapping:" << std::endl;
+   for (int id = 0; id < m_num_cores; id++) {
+@@ -68,6 +72,7 @@ void BHO3::init() {
+       m_num_expected_insts, m_num_max_cycles, active_list[active_id],
+       cur_translate, m_llc, lat_hist_sensitivity, lat_dump_path, is_attacker);
+     core->m_callback = [this](Request& req){return this->receive(req);} ;
++    core->m_attacker_can_flush = attacker_can_flush;
+     m_cores.push_back(core);
+   }
+ 
+@@ -105,12 +110,18 @@ void BHO3::tick() {
+ }
+ 
+ void BHO3::receive(Request& req) {
++  if (m_llc->m_cxl.on) { m_llc->m_cxl.done(req, (double) m_clk); return; }
++  deliver_to_core(req);
++}
++
++void BHO3::deliver_to_core(Request& req) {
+   m_llc->receive(req);
+ 
+   // TODO: LLC latency for the core to receive the request?
+   for (auto r : m_llc->m_receive_requests[req.addr]) {
+     r.arrive = req.arrive;
+     r.depart = req.depart;
++    r.scratchpad = req.scratchpad;
+     m_cores[r.source_id]->receive(r);
+   }
+   m_llc->m_receive_requests[req.addr].clear();
+@@ -125,6 +136,7 @@ bool BHO3::is_finished() {
+   }
+   if (llc_serialize)
+     m_llc->serialize(llc_serialization_filename);
++  static bool reported = (m_llc->m_cxl.report(), true); (void) reported;
+   return true;
+ }
+ 
+diff --git a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhO3.h b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhO3.h
+index a9fb8fc..f015d59 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhO3.h
++++ b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhO3.h
+@@ -32,6 +32,7 @@ class BHO3 final : public IFrontEnd, public Implementation {
+     void init() override;
+     void tick() override;
+     void receive(Request& req);
++    void deliver_to_core(Request& req);
+     bool is_finished() override;
+     void connect_memory_system(IMemorySystem* memory_system) override;
+     int get_num_cores() override;
+diff --git a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhcore.cpp b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhcore.cpp
+index a12f4ea..f641168 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhcore.cpp
++++ b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhcore.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ #include <filesystem>
+ #include <iostream>
+ #include <fstream>
+@@ -160,6 +162,12 @@ void BHO3Core::tick() {
+ 
+   // Second, try to send the load to the LLC
+   if (m_load_addr != -1) {
++    if (m_is_attacker && m_id == 1) {   // the sender is silent during a 0; POOL_BITS=<cycles per bit>:<bits>
++      static const std::string bits = std::getenv("POOL_BITS") ? std::getenv("POOL_BITS") : "";
++      static const size_t colon = bits.find(':');
++      static const long period = bits.empty() ? 0 : std::stol(bits.substr(0, colon));
++      if (period && bits[colon + 1 + (m_clk / period) % (bits.size() - colon - 1)] == '0') return;
++    }
+     if (num_inserted_insts == m_window.m_ipc) {
+       return;
+     }
+@@ -212,6 +220,8 @@ void BHO3Core::receive(Request& req) {
+ 
+   if (!reached_expected_num_insts && depart != std::numeric_limits<Clk_t>::max()) {
+     s_mem_access_cycles += req_duration;
++    static FILE* read_log = std::getenv("POOL_READ_LOG") ? std::fopen(std::getenv("POOL_READ_LOG"), "w") : nullptr;
++    if (read_log && !m_is_attacker) { std::fprintf(read_log, "%ld %d %d %d\n", (long) m_clk, req_duration, req.scratchpad[2], req.scratchpad[3]); std::fflush(read_log); }
+     m_last_mem_cycle = depart;
+     int lat_bucket = req_duration - (req_duration % m_lat_hist_sens);
+     if (m_lat_histogram.find(lat_bucket) == m_lat_histogram.end()) {
+@@ -220,7 +230,7 @@ void BHO3Core::receive(Request& req) {
+     m_lat_histogram[lat_bucket]++;
+   }
+ 
+-  if (m_is_attacker) {
++  if (m_is_attacker && m_attacker_can_flush) {
+     m_llc->clflush(req.addr);
+   }
+ }
+diff --git a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhcore.h b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhcore.h
+index d7b4af0..31b6131 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhcore.h
++++ b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhcore.h
+@@ -104,6 +104,7 @@ class BHO3Core: public Clocked<BHO3Core> {
+     std::filesystem::path m_dump_path;
+ 
+     bool m_is_attacker = false;
++    bool m_attacker_can_flush = true;
+ 
+     void dump_latency_histogram();
+ 
+diff --git a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhllc.cpp b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhllc.cpp
+index 6a5b1ff..2969b29 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhllc.cpp
++++ b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhllc.cpp
+@@ -1,3 +1,7 @@
++#include <random>
++#include <cmath>
++#include <cstdlib>
++#include <string>
+ #include <iostream>
+ #include "frontend/impl/processor/bhO3/bhllc.h"
+ #include "dram/dram.h"
+@@ -17,6 +21,7 @@ m_latency(latency), m_size_bytes(size_bytes), m_linesize_bytes(linesize_bytes),
+   m_blacklist_max_mshrs.resize(num_cores);
+   m_blacklist_status.resize(num_cores);
+   m_allocated_mshrs.resize(num_cores);
++  m_cxl.init(num_cores);
+   // BH Changes End
+ 
+   DEBUG_LOG(DBHO3LLC, m_logger, "Index mask: {0:x}", m_index_mask);
+@@ -24,14 +29,40 @@ m_latency(latency), m_size_bytes(size_bytes), m_linesize_bytes(linesize_bytes),
+   DEBUG_LOG(DBHO3LLC, m_logger, "Tag offset: {}",    m_tag_offset);
+ }
+ 
++// Latency jitter: POOL_JITTER=<mean of an exponential delay>, POOL_PAUSE=<mean gap>:<length>, POOL_SEED; in core cycles.
++static double pool_env(const char* n, int part) {
++  const char* v = std::getenv(n); if (!v) return 0; std::string s(v); auto c = s.find(':');
++  return std::stod(part == 0 ? s.substr(0, c) : s.substr(c + 1));
++}
++static std::mt19937_64& jitter_rng(int i) {
++  static std::mt19937_64 g[3] = {std::mt19937_64(1000 + (uint64_t) pool_env("POOL_SEED", 0)), std::mt19937_64(77000 + (uint64_t) pool_env("POOL_SEED", 0)), std::mt19937_64(99000 + (uint64_t) pool_env("POOL_SEED", 0))};
++  return g[i];
++}
++static long jitter() {
++  static const double tau = pool_env("POOL_JITTER", 0);
++  static const double share = pool_env("POOL_TAIL", 0), mean = pool_env("POOL_TAIL", 1);   // <share>:<mean> of a rare further delay
++  double d = tau > 0 ? std::exponential_distribution<double>(1.0 / tau)(jitter_rng(0)) : 0;
++  if (share > 0 && std::bernoulli_distribution(share)(jitter_rng(2))) d += std::exponential_distribution<double>(1.0 / mean)(jitter_rng(2));
++  return std::lround(d);
++}
++static bool paused(long clk) {
++  static const double gap = pool_env("POOL_PAUSE", 0), len = pool_env("POOL_PAUSE", 1);
++  if (gap <= 0) return false;
++  static double start = std::exponential_distribution<double>(1.0 / gap)(jitter_rng(1));
++  while (clk >= start + len) start += len + std::exponential_distribution<double>(1.0 / gap)(jitter_rng(1));
++  return clk >= start;
++}
++
+ void BHO3LLC::tick() {
+   m_clk++;
+ 
++  const bool hold = paused(m_clk);
+   // Send miss requests to the memory system when LLC latency is met
+   // TODO: Optimization by assuming in-order issue?
++  if (m_cxl.on) m_cxl.tick((double) m_clk, hold, m_memory_system, jitter);
+   auto it = m_miss_list.begin(); 
+   while (it != m_miss_list.end()) {
+-    if (m_clk >= it->first) {
++    if (!hold && m_clk >= it->first) {
+       if (!m_memory_system->send(it->second)) {
+         it++;
+       }
+@@ -121,6 +152,7 @@ bool BHO3LLC::send(Request& req) {
+     }
+     // BH Changes End
+     
++    if (m_cxl.on && req.source_id >= 0 && m_allocated_mshrs[req.source_id] >= m_mshr_per_core) return false;
+     // MSHR miss
+     // Check if there is available MSHR entry
+     if (m_mshrs.size() == m_num_mshrs) {
+@@ -161,7 +193,8 @@ bool BHO3LLC::send(Request& req) {
+     m_receive_requests[req.addr] = _req_v;
+ 
+     // Add to the miss request list
+-    m_miss_list.push_back(std::make_pair(m_clk + m_latency, req));
++    if (m_cxl.on) m_cxl.submit(req, m_clk + m_latency);
++    else m_miss_list.push_back(std::make_pair(m_clk + m_latency + jitter(), req));
+ 
+     // BH Changes Begin
+     if (req.source_id >= 0) {
+diff --git a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhllc.h b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhllc.h
+index 6f28502..e5f3484 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhllc.h
++++ b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/bhllc.h
+@@ -2,6 +2,7 @@
+ #define     RAMULATOR_FRONTEND_PROCESSOR_BH_O3_LLC_H
+ 
+ #include <vector>
++#include "frontend/impl/processor/bhO3/cxl_link.h"
+ #include <list>
+ #include <unordered_map>
+ #include <iostream>
+@@ -60,6 +61,7 @@ class BHO3LLC : public Clocked<BHO3LLC> {
+     // BH Changes End
+ 
+   public:
++    CxlLink m_cxl;
+     int m_latency;
+ 
+     size_t m_size_bytes;
+diff --git a/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/cxl_link.h b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/cxl_link.h
+new file mode 100644
+index 0000000..81016e4
+--- /dev/null
++++ b/gem5/ext/ramulator2/ramulator2/src/frontend/impl/processor/bhO3/cxl_link.h
+@@ -0,0 +1,118 @@
++#pragma once
++// Two or more hosts, each behind its own CXL link, in front of one memory controller of a pool device.
++// Times are given in ns through the environment and kept in core cycles.
++//   POOL_CXL=1          use the link model
++//   POOL_CXL_HOST       one-way delay between a host and its link
++//   POOL_CXL_DEV        one-way delay inside the device (port and queue logic)
++//   POOL_CXL_SLOT       time to send one 16-byte slot; a read request takes one, its data response five
++//   POOL_CXL_Q          request queue entries per host at the device; each is one link credit
++//   POOL_CXL_PORTS      link of every core, e.g. "0,1,0" when cores 0 and 2 are in one host (default: one link per core)
++//   POOL_CXL_QOS=1      load feedback: a response reports the load of the device, and the host slows down when it is high
++//   POOL_CXL_TH, _STEP  interval between two rate adjustments, and the extra gap between requests per level
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <deque>
++#include <functional>
++#include <list>
++#include <string>
++#include <vector>
++#include "base/base.h"
++#include "memory_system/memory_system.h"
++
++namespace Ramulator {
++
++struct CxlLink {
++  static double env(const char* n, double d) { const char* v = std::getenv(n); return v ? std::stod(v) : d; }
++  static constexpr double NS = 1.0 / 0.234375;  // core cycles per ns
++
++  bool on = env("POOL_CXL", 0) > 0;
++  double host = env("POOL_CXL_HOST", 62) * NS, dev = env("POOL_CXL_DEV", 15) * NS, slot = env("POOL_CXL_SLOT", 0.54) * NS;
++  int depth = (int) env("POOL_CXL_Q", 48);
++  bool qos = env("POOL_CXL_QOS", 0) > 0;
++  double window = env("POOL_CXL_TH", 300) * NS, step = env("POOL_CXL_STEP", 5) * NS;
++  int max_level = 8;
++
++  struct Entry { double t; Request r; int load = 0; };
++  struct Port {
++    std::deque<Entry> tx, rsp;      // requests waiting at the host, responses on their way back
++    std::list<Entry> in;            // requests waiting at the device
++    std::deque<double> returning;   // times at which credits arrive back at the host
++    int credits = 0, level = 0, max_load = 0;
++    double req_free = 0, rsp_free = 0, next = 0, adjust_at = 0;
++    long stall = 0, sent = 0, level_sum = 0;
++  };
++  std::vector<Port> p;
++  std::vector<int> link;
++  int turn = 0, in_controller = 0, max_occupancy = 0;
++  std::function<void(Request&)> deliver;
++
++  void init(int n) {
++    p.resize(n); for (auto& q : p) q.credits = depth;
++    for (int i = 0; i < n; i++) link.push_back(i);
++    if (const char* v = std::getenv("POOL_CXL_PORTS")) for (int i = 0; i < n && *v; i++) { link[i] = *v++ - '0'; if (*v == ',') v++; }
++  }
++
++  void submit(const Request& r, double t) { p[link[r.source_id]].tx.push_back({t + host, r}); }
++
++  int occupancy() { int n = in_controller; for (auto& q : p) n += q.in.size(); return n; }
++
++  // The DRAM returned the data of r.
++  void done(const Request& r, double clk) {
++    auto& q = p[link[r.source_id]];
++    int o = occupancy(); in_controller--;
++    double start = std::max(clk + dev, q.rsp_free);
++    q.rsp_free = start + 5 * slot;
++    q.rsp.push_back({q.rsp_free + host, r, o < 8 ? 0 : o < 16 ? 1 : o < 24 ? 2 : 3});
++  }
++
++  void adjust(Port& q, double clk) {
++    q.level += q.max_load == 0 ? -1 : q.max_load == 1 ? 0 : q.max_load == 2 ? 1 : 2;
++    q.level = std::max(0, std::min(max_level, q.level));
++    q.max_load = 0; q.adjust_at = clk + window;
++  }
++
++  template <class J> void tick(double clk, bool hold, IMemorySystem* memory, J jitter) {
++    for (auto& q : p) {
++      while (!q.rsp.empty() && q.rsp.front().t <= clk) {
++        Entry e = q.rsp.front(); q.rsp.pop_front();
++        if (qos) { q.max_load = std::max(q.max_load, e.load); if (e.load >= 2 && clk >= q.adjust_at) adjust(q, clk); }
++        deliver(e.r);
++      }
++      if (qos && clk >= q.adjust_at) adjust(q, clk);
++      while (!q.returning.empty() && q.returning.front() <= clk) { q.returning.pop_front(); q.credits++; }
++      while (!q.tx.empty() && q.tx.front().t <= clk && q.req_free <= clk && q.next <= clk) {
++        if (q.credits == 0) { q.stall++; break; }
++        double start = std::max(q.tx.front().t, q.req_free);
++        q.req_free = start + slot; q.credits--; q.sent++; q.level_sum += q.level;
++        if (q.level) q.next = clk + q.level * step;
++        q.in.push_back({q.req_free + dev + jitter(), q.tx.front().r}); q.tx.pop_front();
++      }
++    }
++    max_occupancy = std::max(max_occupancy, occupancy());
++    if (hold) return;
++    // Serve the hosts in turn, one request per cycle.
++    for (size_t k = 0; k < p.size(); k++) {
++      int h = (turn + k) % p.size();
++      auto& q = p[h];
++      auto best = q.in.end();
++      for (auto it = q.in.begin(); it != q.in.end(); ++it) if (it->t <= clk && (best == q.in.end() || it->t < best->t)) best = it;
++      if (best == q.in.end()) continue;
++      if (!memory->send(best->r)) break;        // the controller is full: this host keeps its turn
++      q.in.erase(best); in_controller++;
++      q.returning.push_back(clk + dev + 12 * NS);
++      turn = (h + 1) % p.size();
++      break;
++    }
++  }
++
++  void report() {
++    if (!on) return;
++    std::printf("\ncxl_max_occupancy: %d\n", max_occupancy);
++    for (size_t h = 0; h < p.size(); h++)
++      std::printf("cxl_sent%zu: %ld\ncxl_credit_stall%zu: %ld\ncxl_level_pct%zu: %ld\n", h, p[h].sent, h, p[h].stall, h, p[h].sent ? 100 * p[h].level_sum / p[h].sent : 0);
++  }
++};
++
++}  // namespace Ramulator
+diff --git a/gem5/ext/ramulator2/ramulator2/src/translation/impl/random_translation.cpp b/gem5/ext/ramulator2/ramulator2/src/translation/impl/random_translation.cpp
+index c57ebd4..9a3a6c5 100644
+--- a/gem5/ext/ramulator2/ramulator2/src/translation/impl/random_translation.cpp
++++ b/gem5/ext/ramulator2/ramulator2/src/translation/impl/random_translation.cpp
+@@ -18,6 +18,7 @@ class RandomTranslation : public ITranslation, public Implementation {
+   protected:
+     std::mt19937_64 m_allocator_rng;
+ 
++    Addr_t m_fmask = 0, m_fval = 0;   // only assign pages whose number has these bits (rank, bank) at this value
+     Addr_t m_max_paddr;         // Max physical address
+     Addr_t m_pagesize;          // Page size in bytes
+     int    m_offsetbits;        // The number of bits for the page offset
+@@ -36,6 +37,8 @@ class RandomTranslation : public ITranslation, public Implementation {
+     void init() override {
+       int seed = param<int>("seed").desc("The seed for the random number generator used to allocate pages.").default_val(123);
+       m_allocator_rng.seed(seed);
++      m_fmask = param<int>("force_ppn_mask").default_val(0);
++      m_fval = param<int>("force_ppn_val").default_val(0);
+ 
+       m_max_paddr   = param<Addr_t>("max_addr").desc("Max physical address of the memory system.").required();
+       m_pagesize    = param<Addr_t>("pagesize_KB").desc("Pagesize in KB.").default_val(4) << 10;
+@@ -75,6 +78,7 @@ class RandomTranslation : public ITranslation, public Implementation {
+           while (
+             (m_reserved_pages.find(ppn_to_assign) != m_reserved_pages.end())
+             || (!m_free_physical_pages[ppn_to_assign])
++            || ((ppn_to_assign & m_fmask) != m_fval)
+           ) {
+             ppn_to_assign = m_allocator_rng() % m_num_pages;
+           }
+@@ -105,4 +109,4 @@ class RandomTranslation : public ITranslation, public Implementation {
+     };
+ };
+ 
+-}   // namespace Ramulator
+\ No newline at end of file
++}   // namespace Ramulator
+\ No newline at end of file

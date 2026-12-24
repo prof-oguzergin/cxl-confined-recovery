@@ -1,0 +1,4 @@
+{"mode": "post", "period": 900, "seed": 3, "tREFI_us": 7.82, "tRFC_ns": 320, "reads": 113922, "refreshes": 255, "during": 0, "longest_ns": [520, 520, 530, 540, 540, 540, 540, 540, 540, 540, 550, 570]}
+{"mode": "post", "period": 1237, "seed": 2, "tREFI_us": 7.82, "tRFC_ns": 320, "reads": 108620, "refreshes": 255, "during": 0, "longest_ns": [520, 520, 540, 540, 540, 540, 540, 540, 540, 540, 540, 540]}
+{"mode": "post", "period": 1237, "seed": 1, "tREFI_us": 7.82, "tRFC_ns": 320, "reads": 108355, "refreshes": 255, "during": 0, "longest_ns": [530, 530, 540, 540, 540, 540, 540, 540, 540, 540, 550, 570]}
+{"mode": "post", "period": 1800, "seed": 4, "tREFI_us": 7.82, "tRFC_ns": 320, "reads": 104101, "refreshes": 255, "during": 0, "longest_ns": [530, 530, 540, 540, 540, 540, 540, 540, 570, 570, 570, 570]}
