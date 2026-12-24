@@ -24,6 +24,9 @@ for rows, c in {"rows close": {}, "rows stay open": OPEN}.items():
             LATENCY[f"table1 / {rows} / {rule} / {t} / on"] = dict(rule=rule, **c, **when(t))
             if rule != "postponed": LATENCY[f"table1 / {rows} / {rule} / {t} / off"] = dict(rule=rule, **c, **when(t), **OFF)      # without a recovery, nothing is postponed
 for t in TIMES: LATENCY[f"table1 / separate precharges / shared queue / {t} / on"] = dict(**SEPARATE, **when(t))
+for t in TIMES:
+    LATENCY[f"table1 / separate precharges / shared queue / {t} / off"] = dict(**SEPARATE, **when(t), **OFF)
+    for rule in RULES[1:]: LATENCY[f"table1 / separate precharges / {rule} / {t} / on"] = dict(rule=rule, **SEPARATE, **when(t))
 ONE = dict(scope="bank", pages="shared rank, own bank")
 pair(LATENCY, "text / one bank / shared queue", **ONE)
 for rule in RULES[1:]: LATENCY[f"text / one bank / {rule} / on"] = dict(rule=rule, **ONE)
@@ -66,6 +69,7 @@ rules("back-off threshold 1024", off=False, threshold=1024, **BUSY)
 rules("back-off threshold 1024, 500 us per bit", threshold=1024, **LONG(500))
 # Separate precharges close the rows
 rules("separate precharges", **SEPARATE, **BUSY)
+BITS["table2 / separate precharges / per rank / on"] = dict(rule="per rank", **SEPARATE, **BUSY)
 rules("separate precharges, random refresh times", refresh="random", **SEPARATE, **BUSY)
 rules("separate precharges, every refresh at a random time", refresh="each at random", **SEPARATE, **BUSY)
 LEAKY = dict(shared="all reads wait", postponed="all reads wait, postponed", **SEPARATE)
