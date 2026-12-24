@@ -39,8 +39,8 @@ for ax, t in ((a, "(a) unconfined recovery"), (b, "(b) confined recovery")):
 a.set_ylabel("reads slower than this", fontsize=7.5, labelpad=2)
 F = dict(fontsize=7, linespacing=1.0, va="center")
 a.text(0.68, 0.004, "PRAC\noff", **F); a.text(1.08, 6.5, "PRAC on", ha="center", **F); a.text(1.56, 0.0006, "1.5 $\\mu$s", color="0.4", **F)
-b.text(1.0, 28, "unconfined", color="0.45", **F); b.annotate("", (1.2, 2.5), (1.3, 13), arrowprops=dict(arrowstyle="-", lw=0.5, color="0.55")); b.text(0.72, 0.13, "shared\nqueue", **F)
-b.text(0.72, 0.0022, "postponed\nor per rank\nor PRAC off", **F)
+b.text(1.0, 28, "unconfined", color="0.45", **F); b.annotate("", (1.2, 2.5), (1.3, 13), arrowprops=dict(arrowstyle="-", lw=0.5, color="0.55")); b.text(0.72, 0.09, "shared\nqueue", **F)
+b.text(0.72, 0.0017, "postponed\nor per rank\nor PRAC off", **F)
 fig.tight_layout(pad=0.3, w_pad=0.7); fig.savefig(ROOT / "figures/fig3.pdf")
 
 # --- Fig. 4: error rate of the receiver on a busy host
@@ -60,13 +60,13 @@ off = [error(k) for k in B if k.startswith("fig4a") and k.endswith("/ off")] + [
 a.axhspan(min(off), max(off), color="0.85", lw=0, zorder=1); a.text(0, max(off) + 0.6, "PRAC off", fontsize=6.8, va="bottom", color="0.25")
 line(a, [(0, "table2 / separate precharges / shared queue / on")] + [(x, f"fig4a / separate precharges, {x}% / on") for x in X], "D", "white")
 line(a, [(0, BUSY + "on")] + [(x, f"fig4a / default, {x}% / on") for x in sorted((*X, 20, 25))], "o", "black")
-a.text(60, 8.0, "separate precharges", fontsize=6.8, ha="center"); a.text(36, 15.5, "default", fontsize=6.8, va="center")
+a.text(60, 8.0, "separate precharges", fontsize=6.8, ha="center"); a.text(34, 15.5, "default controller", fontsize=6.8, va="center")
 a.set_xlim(-3, 100); a.set_xticks([0, 25, 50, 75, 100]); a.set_xlabel("receiver's refresh after\nthe sender's (% of interval)", fontsize=7.2, labelpad=1.5, linespacing=0.95)
 a.set_title("(a) refresh times, PRAC on", fontsize=7.5, pad=3)
 slowed = [f"fig4b / default sender, {n} instructions between reads / on" for n in (50, 24, 10)] + [BUSY + "on"]
 streaming = [f"fig4b / streaming, {n} instructions between reads / off" for n in (24, 16, 10)] + [f"fig4b / streaming, {n} reads in flight / off" for n in (16, 24, 32, 64)]
 line(b, [(peak(k), k) for k in slowed], "o", "black", 3.0); line(b, [(peak(k), k) for k in streaming], "s", "white", 3.0)
-b.text(29.5, 23.5, "streaming,\nPRAC off", fontsize=7, va="center", linespacing=1.15); b.text(22.6, 1.2, "default", fontsize=6.8, va="center"); b.text(10.2, 14.5, "PRAC on", fontsize=7, va="center", linespacing=0.95)
+b.text(29.5, 23.5, "streaming,\nPRAC off", fontsize=7, va="center", linespacing=1.15); b.text(22.6, 1.2, "default sender", fontsize=6.8, va="center"); b.text(10.2, 14.5, "PRAC on", fontsize=7, va="center", linespacing=0.95)
 b.set_xlim(0, 50); b.set_xticks([0, 10, 20, 30, 40, 50]); b.set_xlabel("sender's bandwidth\n(% of peak)", fontsize=7.2, labelpad=1.5)
 b.set_title("(b) cost to the sender", fontsize=7.5, pad=3)
 for ax in (a, b):
