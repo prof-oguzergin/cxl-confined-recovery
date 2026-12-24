@@ -60,7 +60,7 @@ off = [error(k) for k in B if k.startswith("fig4a") and k.endswith("/ off")] + [
 a.axhspan(min(off), max(off), color="0.85", lw=0, zorder=1); a.text(0, max(off) + 0.6, "PRAC off", fontsize=6.8, va="bottom", color="0.25")
 line(a, [(0, "table2 / separate precharges / shared queue / on")] + [(x, f"fig4a / separate precharges, {x}% / on") for x in X], "D", "white")
 line(a, [(0, BUSY + "on")] + [(x, f"fig4a / default, {x}% / on") for x in sorted((*X, 20, 25))], "o", "black")
-a.text(60, 6.0, "separate precharges", fontsize=6.8, ha="center"); a.text(36, 15.5, "default", fontsize=6.8, va="center")
+a.text(60, 8.0, "separate precharges", fontsize=6.8, ha="center"); a.text(36, 15.5, "default", fontsize=6.8, va="center")
 a.set_xlim(-3, 100); a.set_xticks([0, 25, 50, 75, 100]); a.set_xlabel("receiver's refresh after\nthe sender's (% of interval)", fontsize=7.2, labelpad=1.5, linespacing=0.95)
 a.set_title("(a) refresh times, PRAC on", fontsize=7.5, pad=3)
 slowed = [f"fig4b / default sender, {n} instructions between reads / on" for n in (50, 24, 10)] + [BUSY + "on"]

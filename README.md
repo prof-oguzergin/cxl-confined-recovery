@@ -69,6 +69,7 @@ With PRAC off there is nothing to postpone, so the postponed rules have no such 
 * **Refresh times.** `reverse`, `stagger`, `shift_pct`, and `phase_seed` set when each rank is refreshed. `same_bank` replaces all-bank refreshes with same-bank ones.
 * **Attached precharge.** With `auto_precharge`, the last read that a row may serve also closes it. This is the default in our experiments. Without this option, a separate precharge closes the row.
 * **Proactive mitigation.** With `ref_mitigate: n`, every n-th refresh also mitigates the most activated row of each bank.
+* **PRAC timings.** The released model keeps tRAS, tRTP, and tWR at their longer values without PRAC. The patch sets them to the shorter values that DDR5 gives for PRAC (16, 5, and 10 ns), as the erratum of [Chronus](https://arxiv.org/abs/2502.12650) describes.
 * **CXL path.** `cxl_link.h` models a link and a request queue for each host. Its delays, the latency jitter, the rare long delays, and the pauses are set through the `POOL_*` environment variables, which `cxl_link.h` and `bhllc.cpp` describe.
 * **Measurement.** The simulator logs every read of the receiver, with the time that it waited for a refresh or precharge stuck behind the recovering rank. It can switch the sender on and off with a bit string.
 
@@ -79,7 +80,7 @@ The patch has a few more options that the letter does not use.
 * We know of no pool device that is documented to use PRAC, and we do not know how products order their maintenance. The gem5 simulator, for example, refreshes each rank on its own, which avoids the wait.
 * The model has one DRAM channel. It has no CXL switches, writes, link retries, or synchronization. Cores stand for hosts, the device has no cache, and the receiver knows when each bit begins.
 * Whether the receiver waits depends on the controller. By default, or if rows stay open, it waits only if its own refresh comes due with the sender's or soon after it, and is served after it. With separate precharges, it waited at every refresh time that we tried.
-* With LeakyHammer's own settings (16 reads per row and refreshes in pairs), PRAC does not help the pair with 100 µs per bit. It helps with 500 µs per bit.
+* With LeakyHammer's own settings (16 reads per row and refreshes in pairs), PRAC helps the pair little with 100 µs per bit. It helps much more with 500 µs per bit.
 * How much PRAC helps the pair also depends on the other programs. If they read in much shorter bursts, the pair gets few bits wrong even without PRAC.
 * Both remedies need one rank per host. They do not stop the leak through ordinary traffic.
 
